@@ -1,6 +1,8 @@
 import os
+import threading
 import time
 from playwright.sync_api import sync_playwright
+from tqdm import tqdm
 
 URLS = [
     "https://fuckingfast.co/pz8s3hqei9jc#Grand_Theft_Auto_VI_Xbox_Recompile_--_fitgirl-repacks.site_--_.part01.rar",
@@ -83,7 +85,9 @@ URLS = [
 
 OUTPUT_DIR = "downloads"
 PROFILE_DIR = "pw_profile"
+TEMP_DL_DIR = os.path.join(OUTPUT_DIR, ".tmp_playwright")
 os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(TEMP_DL_DIR, exist_ok=True)
 
 
 def wait_for_verification_to_clear(page, max_wait=60):
@@ -128,17 +132,74 @@ def find_download_button(page):
     return None, None
 
 
+def monitor_download_progress(temp_dir, expected_bytes, label, stop_event):
+    """Polls Playwright's temp download directory and updates a live tqdm bar."""
+    known_files = set(os.listdir(temp_dir))
+    active_file = None
+
+    with tqdm(
+        total=expected_bytes if expected_bytes > 0 else None,
+        unit="B",
+        unit_scale=True,
+        unit_divisor=1024,
+        desc=label,
+        ncols=100,
+        leave=True,
+    ) as pbar:
+        last_size = 0
+        while not stop_event.is_set():
+            if active_file is None:
+                current_files = set(os.listdir(temp_dir)) - known_files
+                if current_files:
+                    # Pick the newest temp file created for this download
+                    candidates = [os.path.join(temp_dir, f) for f in current_files]
+                    active_file = max(candidates, key=os.path.getctime)
+
+            if active_file and os.path.exists(active_file):
+                try:
+                    current_size = os.path.getsize(active_file)
+                    if expected_bytes > 0 and current_size > pbar.total:
+                        pbar.total = current_size
+                    delta = current_size - last_size
+                    if delta > 0:
+                        pbar.update(delta)
+                        last_size = current_size
+                except OSError:
+                    pass
+
+            time.sleep(0.25)
+
+        # Snap bar to 100% when download completes cleanly
+        if pbar.total and last_size < pbar.total:
+            pbar.update(pbar.total - last_size)
+
+
 def download_all():
     failed = []
+    expected_size = {"bytes": 0}
 
     with sync_playwright() as p:
         context = p.chromium.launch_persistent_context(
             user_data_dir=PROFILE_DIR,
+            downloads_path=TEMP_DL_DIR,
             headless=False,
             accept_downloads=True,
             args=["--disable-blink-features=AutomationControlled"],
         )
         main_page = context.pages[0] if context.pages else context.new_page()
+
+        # Capture Content-Length from the file stream response so tqdm knows the exact 100% target
+        def capture_content_length(response):
+            try:
+                disp = response.headers.get("content-disposition", "").lower()
+                ctype = response.headers.get("content-type", "").lower()
+                clen = response.headers.get("content-length")
+                if clen and ("attachment" in disp or "octet-stream" in ctype or "rar" in ctype):
+                    expected_size["bytes"] = int(clen)
+            except Exception:
+                pass
+
+        context.on("response", capture_content_length)
 
         def close_popups(new_page):
             if new_page != main_page:
@@ -161,10 +222,13 @@ def download_all():
             success = False
 
             for attempt in range(1, 4):
+                stop_event = threading.Event()
+                watcher = None
                 try:
                     if main_page.is_closed():
                         main_page = context.new_page()
 
+                    expected_size["bytes"] = 0
                     main_page.goto(url, wait_until="domcontentloaded", timeout=30_000)
                     time.sleep(2)
 
@@ -173,10 +237,8 @@ def download_all():
 
                     btn, btn_text = find_download_button(main_page)
                     if not btn:
-                        print(f"    Page title: {main_page.title()} | URL: {main_page.url}")
                         raise RuntimeError("No visible download button found")
 
-                    print(f"    Clicking element with text: '{btn_text}'")
                     try:
                         with main_page.expect_download(timeout=8_000) as download_info:
                             btn.click()
@@ -185,12 +247,26 @@ def download_all():
                             btn.click()
 
                     download = download_info.value
+                    short_label = f"Part {idx:02d}/{len(URLS)}"
+                    watcher = threading.Thread(
+                        target=monitor_download_progress,
+                        args=(TEMP_DL_DIR, expected_size["bytes"], short_label, stop_event),
+                        daemon=True,
+                    )
+                    watcher.start()
+
                     download.save_as(filepath)
+                    stop_event.set()
+                    watcher.join(timeout=2)
+
                     size = os.path.getsize(filepath)
                     print(f"    Saved {filename} ({size:,} bytes)")
                     success = True
                     break
                 except Exception as exc:
+                    stop_event.set()
+                    if watcher:
+                        watcher.join(timeout=2)
                     print(f"    Attempt {attempt} failed: {exc}")
                     time.sleep(2)
 
@@ -200,6 +276,12 @@ def download_all():
             time.sleep(1)
 
         context.close()
+
+    # Clean up empty temp folder if possible
+    try:
+        os.rmdir(TEMP_DL_DIR)
+    except OSError:
+        pass
 
     print("\nFinished.")
     if failed:
